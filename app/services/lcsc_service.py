@@ -8,6 +8,7 @@ import subprocess
 import json
 import os
 import logging
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -40,6 +41,7 @@ CACHE_TTL_SECONDS = int(os.getenv("LCSC_CACHE_TTL", str(12 * 3600)))
 
 # 本地缓存：LC 编号 → 查询结果
 _cache: Dict[str, Dict[str, Any]] = {}
+_cache_lock = threading.RLock()
 _CACHE_FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
     "db", "lcsc_cache.json",
@@ -49,24 +51,28 @@ _CACHE_FILE = os.path.join(
 def _load_cache():
     """从文件加载缓存"""
     global _cache
-    try:
-        if os.path.exists(_CACHE_FILE):
-            with open(_CACHE_FILE, "r", encoding="utf-8") as f:
-                _cache = json.load(f)
-            logger.info("Loaded %d cached LCSC entries", len(_cache))
-    except Exception as e:
-        logger.warning("Failed to load LCSC cache: %s", e)
-        _cache = {}
+    with _cache_lock:
+        try:
+            if os.path.exists(_CACHE_FILE):
+                with open(_CACHE_FILE, "r", encoding="utf-8") as f:
+                    _cache = json.load(f)
+                logger.info("Loaded %d cached LCSC entries", len(_cache))
+        except Exception as e:
+            logger.warning("Failed to load LCSC cache: %s", e)
+            _cache = {}
 
 
 def _save_cache():
-    """保存缓存到文件"""
-    try:
-        os.makedirs(os.path.dirname(_CACHE_FILE), exist_ok=True)
-        with open(_CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(_cache, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        logger.warning("Failed to save LCSC cache: %s", e)
+    """原子保存缓存到文件（先写临时文件再替换，避免并发读到半截 JSON）"""
+    with _cache_lock:
+        try:
+            os.makedirs(os.path.dirname(_CACHE_FILE), exist_ok=True)
+            tmp_file = f"{_CACHE_FILE}.tmp"
+            with open(tmp_file, "w", encoding="utf-8") as f:
+                json.dump(_cache, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_file, _CACHE_FILE)
+        except Exception as e:
+            logger.warning("Failed to save LCSC cache: %s", e)
 
 
 # 启动时加载缓存
@@ -92,8 +98,9 @@ def _cache_store(lc_code: str, data: Dict[str, Any]) -> Dict[str, Any]:
     """写入缓存并落盘，返回对外结果"""
     entry = _public_view(data)
     entry["_cached_at"] = time.time()
-    _cache[lc_code] = entry
-    _save_cache()
+    with _cache_lock:
+        _cache[lc_code] = entry
+        _save_cache()
     return _public_view(entry)
 
 
@@ -594,7 +601,8 @@ def preload_inventory_lc_codes():
                     logger.debug("Public API preload failed for %s: %s", code, e)
                     info = None
                 if info:
-                    _cache[code] = {**_public_view(info), "_cached_at": time.time()}
+                    with _cache_lock:
+                        _cache[code] = {**_public_view(info), "_cached_at": time.time()}
                     _preload_status["queried"] += 1
                     public_ok += 1
                 else:
@@ -635,7 +643,8 @@ def preload_inventory_lc_codes():
 
                         for code, result in batch_results.items():
                             if result and "error" not in result:
-                                _cache[code] = {**_public_view(result), "_cached_at": time.time()}
+                                with _cache_lock:
+                                    _cache[code] = {**_public_view(result), "_cached_at": time.time()}
                                 _preload_status["queried"] += 1
                             else:
                                 all_failed.append(code)
@@ -677,7 +686,8 @@ def preload_inventory_lc_codes():
                             retry_results = data.get("results", {})
                             for code, result in retry_results.items():
                                 if result and "error" not in result:
-                                    _cache[code] = {**_public_view(result), "_cached_at": time.time()}
+                                    with _cache_lock:
+                                        _cache[code] = {**_public_view(result), "_cached_at": time.time()}
                                     _preload_status["queried"] += 1
                                     _preload_status["failed"] -= 1
                             _save_cache()
