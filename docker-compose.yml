@@ -11,6 +11,10 @@ services:
     environment:
       - DATABASE_URL=sqlite:////app/db/partshelf.db
       - LOG_LEVEL=WARNING
+      # 固定 SECRET_KEY，避免容器重启后所有登录态失效；生产请在 .env 中覆盖为随机值
+      - SECRET_KEY=${SECRET_KEY:-partshelf-dev-secret-change-me}
+      # 经 HTTPS 反向代理访问时设为 true
+      - COOKIE_SECURE=${COOKIE_SECURE:-false}
     working_dir: /app
     networks:
       - cloudflare_net

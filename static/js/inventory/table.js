@@ -358,29 +358,24 @@ function updateDetailOperationHint() {
 async function updateDetailQuantity() {
     const modal = document.getElementById('componentDetailModal');
     const partId = modal.dataset.partId;
-    const newQuantity = document.getElementById('detailUpdateQuantity').value.trim();
+    const rawQuantity = document.getElementById('detailUpdateQuantity').value.trim();
     const operationMode = document.getElementById('detailOperationMode').value;
 
-    if (!newQuantity || isNaN(newQuantity)) {
-        alert('请输入有效数量');
+    if (!/^\d+$/.test(rawQuantity)) {
+        alert('请输入有效的非负整数');
         return;
     }
-
-    // 计算数量变化
-    let quantityChange;
-    if (operationMode === 'add') {
-        quantityChange = parseInt(newQuantity);
-    } else if (operationMode === 'subtract') {
-        quantityChange = -parseInt(newQuantity);
-    } else {
-        const currentQty = parseInt(document.getElementById('detailPartQuantity').textContent) || 0;
-        quantityChange = parseInt(newQuantity) - currentQty;
+    const quantity = parseInt(rawQuantity, 10);
+    if (operationMode !== 'set' && quantity <= 0) {
+        alert('入库/出库数量必须大于 0');
+        return;
     }
 
     try {
         const formData = new FormData();
         formData.append('part_id', partId);
-        formData.append('quantity_change', quantityChange);
+        formData.append('operation_mode', operationMode);
+        formData.append('quantity', quantity);
         formData.append('remark', '详情页更新');
 
         const response = await fetch('/api/inventory/update_quantity', {
@@ -393,8 +388,9 @@ async function updateDetailQuantity() {
             throw new Error(err.detail || '更新失败');
         }
 
-        console.info('[库存] 详情页更新数量: part_id=%d, 变动=%d', partId, change);
-        alert('数量更新成功！');
+        const data = await response.json();
+        console.info('[库存] 详情页更新数量: part_id=%s, 模式=%s, 数量=%d, 新库存=%s', partId, operationMode, quantity, data.new_quantity);
+        alert('数量更新成功！当前库存: ' + data.new_quantity);
         // 重新加载器件详情
         loadComponentDetails(partId);
         // 刷新主表格

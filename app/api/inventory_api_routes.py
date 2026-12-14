@@ -11,7 +11,7 @@ import io
 import logging
 from typing import List
 from openpyxl import Workbook
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import RedirectResponse, StreamingResponse
 from sqlalchemy.orm import Session
 from app.schemas.file_template import FileTemplateAdd
@@ -64,34 +64,55 @@ def add_part_to_inventory(
 @router.post("/update_quantity")
 def update_quantity(
     part_id: int = Form(...),
-    quantity_change: int = Form(...),
+    quantity_change: int = Form(0),
     remark: str = Form(""),
+    operation_mode: str = Form(None),
+    quantity: int = Form(None),
     db: Session = Depends(get_db),
     user=Depends(get_current_user_required)
 ):
     """
     更新库存数量
-    - quantity_change > 0: 入库
-    - quantity_change < 0: 出库
-    - quantity_change = 0: 调整
+    - 推荐显式传 operation_mode(add/subtract/set) + quantity（新接口，语义明确）
+    - 兼容旧参数 quantity_change：>0 入库，<0 出库，=0 视为无变化（不再清空库存）
     """
-    # 根据数量变化确定操作模式
-    if quantity_change > 0:
-        operation_mode, quantity = "add", quantity_change
-    elif quantity_change < 0:
-        operation_mode, quantity = "subtract", abs(quantity_change)
+    remark = remark or ""
+
+    if operation_mode:
+        if operation_mode not in ("add", "subtract", "set"):
+            raise HTTPException(status_code=400, detail="无效的 operation_mode")
+        mode = operation_mode
+        qty = quantity if quantity is not None else abs(quantity_change)
     else:
-        operation_mode, quantity = "set", 0
-    
+        if quantity_change > 0:
+            mode, qty = "add", quantity_change
+        elif quantity_change < 0:
+            mode, qty = "subtract", abs(quantity_change)
+        else:
+            # 旧接口 quantity_change=0 过去会被当作 set 0 清空库存，这里改为无操作
+            from app.crud.inventory import get_inventory_by_part_id
+            inv = get_inventory_by_part_id(db, part_id)
+            if not inv:
+                raise HTTPException(status_code=404, detail="Inventory record not found.")
+            logger.info("库存无变化(quantity_change=0): part_id=%d", part_id)
+            return {"success": True, "new_quantity": inv.quantity_available, "message": "库存未变化"}
+
+    if mode == "set":
+        if qty is None or qty < 0:
+            raise HTTPException(status_code=400, detail="设置的数量不能为负数")
+    elif qty is None or qty <= 0:
+        raise HTTPException(status_code=400, detail="变动数量必须大于 0")
+
     update_data = PartInventoryQuantityUpdate(
         part_id=part_id,
-        quantity=quantity,
-        operation_mode=operation_mode
+        quantity=qty,
+        operation_mode=mode
     )
-    
+
     result = InventoryService.update_inventory_quantity(db, update_data, remark)
-    op_label = "入库" if quantity_change > 0 else ("出库" if quantity_change < 0 else "调整")
-    logger.info("库存%s: part_id=%d, 变动=%d, 备注=%s, 新库存=%d", op_label, part_id, quantity_change, remark, result.updatedQuantity)
+    op_label = {"add": "入库", "subtract": "出库", "set": "调整"}[mode]
+    change = {"add": qty, "subtract": -qty, "set": 0}[mode]
+    logger.info("库存%s: part_id=%d, 变动=%d, 备注=%s, 新库存=%d", op_label, part_id, change, remark, result.updatedQuantity)
     return {"success": True, "new_quantity": result.updatedQuantity, "message": "库存更新成功"}
 
 @router.get("/inventory_history")
@@ -100,7 +121,8 @@ def get_inventory_history(
     operation_type: str = Query(None, description="操作类型: in/out/adjust"),
     page: int = Query(1, description="页码", ge=1),
     page_size: int = Query(20, description="每页数量", ge=1, le=100),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user_required)
 ):
     """获取库存操作历史记录"""
     from app.crud.inventory_history import (
@@ -113,11 +135,11 @@ def get_inventory_history(
     
     # 根据是否指定part_id选择不同的查询方法
     if part_id:
-        history_list = get_inventory_history_by_part_id(db, part_id, limit=page_size, offset=offset)
-        total_count = get_inventory_history_count(db, part_id)
+        history_list = get_inventory_history_by_part_id(db, part_id, limit=page_size, offset=offset, operation_type=operation_type)
+        total_count = get_inventory_history_count(db, part_id, operation_type=operation_type)
     else:
         history_list = get_all_inventory_history(db, limit=page_size, offset=offset, operation_type=operation_type)
-        total_count = get_inventory_history_count(db)
+        total_count = get_inventory_history_count(db, operation_type=operation_type)
     
     # 构建响应数据
     result = [{
@@ -148,7 +170,8 @@ def get_parts_inventory_list(
     page_size: int = Query(100, description="每页数量", ge=1, le=500),
     sort_field: str = Query(None, description="排序字段"),
     sort_direction: str = Query("asc", description="排序方向", pattern="^(asc|desc|)$"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user_required)
 ):
     """获取零件库存列表（支持分页和排序）"""
     if sort_field is None:
@@ -179,7 +202,7 @@ async def import_order_excel_file(
         raise
 
 @router.get("/get_part_by_id")
-def get_part_by_id(part_id: int = Query(..., description="ID of the part to retrieve"), db: Session = Depends(get_db)):
+def get_part_by_id(part_id: int = Query(..., description="ID of the part to retrieve"), db: Session = Depends(get_db), user=Depends(get_current_user_required)):
     """根据ID获取零件详情"""
     return InventoryService.get_part_by_id(db, part_id)
 
@@ -224,7 +247,7 @@ def fix_missing_part_numbers(db: Session = Depends(get_db), user=Depends(get_cur
     return InventoryService.fix_missing_part_numbers(db)
 
 @router.get("/search")
-def search_in_inventory(search_key:str, db: Session = Depends(get_db)):
+def search_in_inventory(search_key:str, db: Session = Depends(get_db), user=Depends(get_current_user_required)):
     """搜索零件"""
     return InventoryService.search(search_key, db)
 
@@ -233,7 +256,8 @@ def advanced_search_in_inventory(
     filter_data: PartInventoryFilter,
     sort_field: str = Query(None, description="排序字段"),
     sort_direction: str = Query("asc", description="排序方向", pattern="^(asc|desc|)$"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user_required)
 ):
     """高级筛选（支持多条件组合和排序）"""
     if sort_field is None:
@@ -243,24 +267,24 @@ def advanced_search_in_inventory(
 # ==================== 基础数据接口 ====================
 
 @router.get("/category_param_values")
-def get_category_param_values(category_id: int = Query(...), db: Session = Depends(get_db)):
+def get_category_param_values(category_id: int = Query(...), db: Session = Depends(get_db), user=Depends(get_current_user_required)):
     """获取指定类别下零件的参数值分布（用于侧栏参数筛选）"""
     return InventoryService.get_category_param_values(db, category_id)
 
 @router.get("/manufacturers")
-def get_all_manufacturers(db: Session = Depends(get_db)):
+def get_all_manufacturers(db: Session = Depends(get_db), user=Depends(get_current_user_required)):
     """获取所有制造商列表"""
     manufacturers = InventoryService.get_all_manufacturers(db)
     return [{"id": m.id, "name": m.name} for m in manufacturers]
 
 @router.get("/packages")
-def get_all_packages(db: Session = Depends(get_db)):
+def get_all_packages(db: Session = Depends(get_db), user=Depends(get_current_user_required)):
     """获取所有封装类型列表"""
     packages = InventoryService.get_all_packages(db)
     return [{"id": p.id, "name": p.package_type} for p in packages]
 
 @router.get("/types")
-def get_all_types(db: Session = Depends(get_db)):
+def get_all_types(db: Session = Depends(get_db), user=Depends(get_current_user_required)):
     """获取所有零件类型列表"""
     types = InventoryService.get_all_types(db)
     return [{"id": t.id, "name": t.part_type} for t in types]
@@ -379,7 +403,7 @@ def _add_type_dropdowns(workbook: Workbook, worksheet, db: Session, type_col: st
 
 
 @router.get("/export_template_excel")
-def export_import_template_excel(db: Session = Depends(get_db)):
+def export_import_template_excel(db: Session = Depends(get_db), user=Depends(get_current_user_required)):
     """导出导入模板为Excel格式"""
     # 创建工作簿和工作表
     workbook = Workbook()

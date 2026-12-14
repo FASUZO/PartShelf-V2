@@ -4,6 +4,7 @@
 """
 
 import logging
+import os
 import time
 from collections import defaultdict
 from fastapi import APIRouter, Depends, Response, Request, HTTPException
@@ -67,7 +68,7 @@ def login(body: LoginRequest, request: Request, response: Response, db: Session 
         key="access_token",
         value=token,
         httponly=True,
-        secure=False,  # HTTP 环境设为 False，HTTPS 环境设为 True
+        secure=os.getenv("COOKIE_SECURE", "false").lower() in ("1", "true", "yes"),
         max_age=24 * 60 * 60,  # 24 小时（原 7 天过长）
         samesite="lax"
     )

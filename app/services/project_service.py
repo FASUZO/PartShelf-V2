@@ -89,9 +89,9 @@ class ProjectService:
             bom_list.append({
                 "part_id": part.id,
                 "part_name": part.name,
-                "manufacturer": part.manufacturer,
-                "part_type": part.part_type,
-                "package": part.package,
+                "manufacturer": part.manufacturer.name if part.manufacturer else None,
+                "part_type": part.type.part_type if part.type else None,
+                "package": part.package.package_type if part.package else None,
                 "quantity_needed": project_part.quantity_needed,
                 "description": part.description
             })

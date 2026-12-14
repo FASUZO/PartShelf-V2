@@ -97,9 +97,12 @@
 
           if (resp.ok) {
             var data = await resp.json();
-            // 跳转到首页或来源页面
+            // 跳转到首页或来源页面（仅允许站内相对路径，防止开放重定向）
             var params = new URLSearchParams(window.location.search);
             var redirect = params.get('redirect') || '/';
+            if (!redirect.startsWith('/') || redirect.startsWith('//')) {
+              redirect = '/';
+            }
             window.location.href = redirect;
           } else {
             var err = await resp.json();

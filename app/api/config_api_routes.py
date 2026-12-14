@@ -38,7 +38,7 @@ router = APIRouter()
 
 
 @router.get("/bundle", response_model=ConfigBundle)
-def get_bundle(db: Session = Depends(get_db)):
+def get_bundle(db: Session = Depends(get_db), user=Depends(get_current_user_required)):
     return get_config_bundle(db)
 
 
@@ -181,7 +181,9 @@ def update_mqtt_config(payload: MqttConfigIn, db: Session = Depends(get_db), use
     if payload.mqtt_username is not None:
         _set_config_value(db, "mqtt_username", payload.mqtt_username)
     if payload.mqtt_password is not None:
-        _set_config_value(db, "mqtt_password", payload.mqtt_password)
+        # "********" 是 GET 返回的掩码，前端未修改直接保存时不得覆盖真实密码
+        if payload.mqtt_password != "********":
+            _set_config_value(db, "mqtt_password", payload.mqtt_password)
     if payload.mqtt_topic_prefix is not None:
         _set_config_value(db, "mqtt_topic_prefix", payload.mqtt_topic_prefix)
 
@@ -193,7 +195,7 @@ def update_mqtt_config(payload: MqttConfigIn, db: Session = Depends(get_db), use
 
 
 @router.get("/mqtt/status")
-def get_mqtt_status():
+def get_mqtt_status(user=Depends(get_current_user_required)):
     """获取 MQTT 连接状态"""
     from app.services.mqtt_service import get_status
     return get_status()

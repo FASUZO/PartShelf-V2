@@ -223,8 +223,8 @@ async def get_login_status(user=Depends(get_current_user_required)):
 
 
 @router.get("/preload/status")
-async def get_preload_status():
-    """获取 LC 预加载状态（无需鉴权，前端轮询用）"""
+async def get_preload_status(user=Depends(get_current_user_required)):
+    """获取 LC 预加载状态（前端轮询用）"""
     from app.services.lcsc_service import get_preload_status
     return get_preload_status()
 

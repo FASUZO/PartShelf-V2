@@ -30,12 +30,14 @@ def get_inventory_history_by_part_id(
     db: Session,
     part_id: int,
     limit: int = 50,
-    offset: int = 0
+    offset: int = 0,
+    operation_type: Optional[str] = None
 ) -> List[InventoryHistory]:
     """获取指定零件的库存历史记录"""
-    return db.query(InventoryHistory).filter(
-        InventoryHistory.part_id == part_id
-    ).order_by(desc(InventoryHistory.created_at)).offset(offset).limit(limit).all()
+    query = db.query(InventoryHistory).filter(InventoryHistory.part_id == part_id)
+    if operation_type:
+        query = query.filter(InventoryHistory.operation_type == operation_type)
+    return query.order_by(desc(InventoryHistory.created_at)).offset(offset).limit(limit).all()
 
 def get_all_inventory_history(
     db: Session,
@@ -49,9 +51,11 @@ def get_all_inventory_history(
         query = query.filter(InventoryHistory.operation_type == operation_type)
     return query.order_by(desc(InventoryHistory.created_at)).offset(offset).limit(limit).all()
 
-def get_inventory_history_count(db: Session, part_id: Optional[int] = None) -> int:
+def get_inventory_history_count(db: Session, part_id: Optional[int] = None, operation_type: Optional[str] = None) -> int:
     """获取历史记录总数"""
     query = db.query(InventoryHistory)
     if part_id:
         query = query.filter(InventoryHistory.part_id == part_id)
+    if operation_type:
+        query = query.filter(InventoryHistory.operation_type == operation_type)
     return query.count()
