@@ -1,6 +1,7 @@
 """
 LCSC 查询服务
-通过持久化 HTTP 服务查询立创商城 BOM 数据，支持本地缓存加速
+优先通过立创 EDA 公开接口获取零件信息（免登录、毫秒级），
+失败时降级到持久化 HTTP 浏览器服务（BOM 抓取）与本地缓存。
 """
 
 import subprocess
@@ -8,7 +9,10 @@ import json
 import os
 import logging
 import time
-from typing import Optional, Dict, Any, List
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Optional, Dict, Any, List, Tuple
 
 logger = logging.getLogger("partshelf.lcsc")
 
@@ -19,6 +23,20 @@ SCRAPER_SCRIPT = os.path.join(
 SCRAPER_PORT = 3001
 SCRAPER_BASE_URL = f"http://localhost:{SCRAPER_PORT}"
 _scraper_process = None
+
+# 立创 EDA 公开商品接口（返回型号/品牌/封装/阶梯价/库存/参数/数据手册，无需登录）
+LCEDA_SEARCH_URL = "https://pro.lceda.cn/api/eda/product/search"
+EASYEDA_COMPONENT_URL = "https://easyeda.com/api/products/{code}/components?version=6.4.19.5"
+_LCEDA_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Referer": "https://pro.lceda.cn/",
+}
+# 本地缓存有效期（秒），过期后重新拉取价格/库存；可通过环境变量覆盖
+CACHE_TTL_SECONDS = int(os.getenv("LCSC_CACHE_TTL", str(12 * 3600)))
 
 # 本地缓存：LC 编号 → 查询结果
 _cache: Dict[str, Dict[str, Any]] = {}
@@ -53,6 +71,232 @@ def _save_cache():
 
 # 启动时加载缓存
 _load_cache()
+
+
+def _public_view(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """返回对外结果（去掉内部缓存元数据）"""
+    return {k: v for k, v in entry.items() if not k.startswith("_")}
+
+
+def _cache_is_fresh(entry: Optional[Dict[str, Any]]) -> bool:
+    """缓存条目是否仍在有效期内（旧版无时间戳条目视为过期，按需刷新）"""
+    if not entry:
+        return False
+    ts = entry.get("_cached_at")
+    if not isinstance(ts, (int, float)):
+        return False
+    return (time.time() - ts) < CACHE_TTL_SECONDS
+
+
+def _cache_store(lc_code: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    """写入缓存并落盘，返回对外结果"""
+    entry = _public_view(data)
+    entry["_cached_at"] = time.time()
+    _cache[lc_code] = entry
+    _save_cache()
+    return _public_view(entry)
+
+
+def _normalize_params(raw: Any) -> str:
+    """将参数文本统一为「键：值; 键：值」格式（与前端/库存参数解析一致）"""
+    if not raw:
+        return ""
+    if isinstance(raw, dict):
+        pairs = [(str(k).strip(), str(v).strip()) for k, v in raw.items()]
+    else:
+        pairs = []
+        for part in str(raw).replace("\n", ";").replace("；", ";").split(";"):
+            part = part.strip()
+            if not part:
+                continue
+            pos_en = part.find(":")
+            pos_cn = part.find("：")
+            positions = [p for p in (pos_en, pos_cn) if p > 0]
+            if not positions:
+                continue
+            pos = min(positions)
+            pairs.append((part[:pos].strip(), part[pos + 1:].strip()))
+    cleaned = [(k, v) for k, v in pairs if k and v and v != "-"]
+    return "; ".join(f"{k}：{v}" for k, v in cleaned)
+
+
+def _fetch_json(url: str, timeout: float = 10.0) -> Optional[dict]:
+    """带浏览器请求头的 JSON GET（默认 urllib UA 会被立创 CDN 拦截）"""
+    req = urllib.request.Request(url, headers=_LCEDA_HEADERS)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        logger.debug("LCEDA GET %s failed: %s", url, e)
+        return None
+
+
+def _abs_url(url: Optional[str], base: str = "https://pro.lceda.cn") -> str:
+    if not url:
+        return ""
+    return urllib.parse.urljoin(base, url)
+
+
+def _normalize_lceda_product(p: Dict[str, Any]) -> Dict[str, Any]:
+    """把 pro.lceda.cn 商品条目转为 PartShelf 统一的查询结果结构"""
+    device = p.get("device_info") or {}
+    attrs = device.get("attributes") or {}
+    code = p.get("code") or ""
+
+    raw_price_list = p.get("priceList") or []
+    price_list = [
+        {
+            "startNumber": tier.get("startNumber"),
+            "endNumber": tier.get("endNumber"),
+            "price": tier.get("price"),
+        }
+        for tier in raw_price_list
+        if isinstance(tier, dict) and tier.get("price") is not None
+    ]
+    price = None
+    if price_list:
+        price = price_list[0].get("price")
+    if price is None:
+        price = p.get("maxPrice")
+
+    try:
+        stock = int(float(p.get("stockNumber") or 0))
+    except (TypeError, ValueError):
+        stock = 0
+
+    moq_raw = p.get("splitRatio") or p.get("minPacketNumber") or 1
+    try:
+        moq = int(moq_raw)
+    except (TypeError, ValueError):
+        moq = 1
+
+    pdf_url = _abs_url(p.get("pdfFileUrl"))
+    datasheet_url = pdf_url or attrs.get("Datasheet") or ""
+
+    images = [u for u in str(p.get("image") or "").split("<$>") if u.strip()]
+    # 优先保留商品图（jpg/png），过滤证书类图片之外的杂项也在首位
+    image = images[0] if images else ""
+
+    params = _normalize_params(device.get("description") or device.get("Description") or "")
+
+    return {
+        "lcCode": code,
+        "productName": p.get("name") or "",
+        "productModel": p.get("model") or attrs.get("Manufacturer Part") or "",
+        "brand": p.get("brandName") or attrs.get("Manufacturer") or "",
+        "pack": p.get("standard") or attrs.get("Supplier Footprint") or "",
+        "price": str(price) if price is not None else "",
+        "priceList": price_list,
+        "stock": stock,
+        "stockStatus": "now" if stock > 0 else "unknown",
+        "moq": moq,
+        "params": params,
+        "description": p.get("desc") or p.get("catalogName") or "",
+        "category": p.get("catalogName") or "",
+        "image": image,
+        "datasheetUrl": datasheet_url,
+        "productUrl": (
+            f"https://item.szlcsc.com/{p.get('id')}.html" if p.get("id") else ""
+        ),
+        "jlcpcbPartClass": p.get("JLCPCB Part Class") or attrs.get("JLCPCB Part Class") or "",
+        "source": "lceda",
+    }
+
+
+def _fetch_from_lceda(lc_code: str, timeout: float = 10.0) -> Optional[Dict[str, Any]]:
+    """从立创 EDA 公开商品检索接口获取信息（无需登录）"""
+    url = f"{LCEDA_SEARCH_URL}?keyword={urllib.parse.quote(lc_code)}"
+    data = _fetch_json(url, timeout=timeout)
+    if not data:
+        return None
+    result = data.get("result") or {}
+    products = result.get("productList") or []
+    target = None
+    for p in products:
+        if isinstance(p, dict) and p.get("code") == lc_code:
+            target = p
+            break
+    if target is None:
+        return None
+    info = _normalize_lceda_product(target)
+    if not info.get("productModel") and not info.get("productName"):
+        return None
+    return info
+
+
+def _normalize_easyeda_component(lc_code: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """备用：EasyEDA components 接口（仅含基础属性与库存/价格）"""
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        return None
+    data_str = result.get("dataStr")
+    if isinstance(data_str, str):
+        try:
+            data_str = json.loads(data_str)
+        except Exception:
+            data_str = {}
+    head = (data_str or {}).get("head") or {}
+    c_para = head.get("c_para") or {}
+    sz = result.get("szlcsc") or {}
+    lc = result.get("lcsc") or {}
+    price_src = sz if sz.get("price") is not None else lc
+
+    try:
+        stock = int(float(price_src.get("stock") or 0))
+    except (TypeError, ValueError):
+        stock = 0
+    moq_raw = price_src.get("min") or price_src.get("step") or 1
+    try:
+        moq = int(moq_raw)
+    except (TypeError, ValueError):
+        moq = 1
+
+    thumb = result.get("thumb") or ""
+    if thumb.startswith("//"):
+        thumb = "https:" + thumb
+    tags = result.get("tags") or []
+
+    return {
+        "lcCode": lc_code,
+        "productName": result.get("description") or result.get("title") or "",
+        "productModel": c_para.get("Manufacturer Part") or result.get("title") or "",
+        "brand": c_para.get("Manufacturer") or "",
+        "pack": c_para.get("package") or "",
+        "price": str(price_src.get("price")) if price_src.get("price") is not None else "",
+        "priceList": [],
+        "stock": stock,
+        "stockStatus": "now" if stock > 0 else "unknown",
+        "moq": moq,
+        "params": "",
+        "description": result.get("description") or "",
+        "category": tags[0] if tags else "",
+        "image": thumb,
+        "datasheetUrl": "",
+        "productUrl": lc.get("url") or sz.get("url") or "",
+        "jlcpcbPartClass": c_para.get("JLCPCB Part Class") or "",
+        "source": "easyeda",
+    }
+
+
+def _fetch_from_easyeda(lc_code: str, timeout: float = 10.0) -> Optional[Dict[str, Any]]:
+    url = EASYEDA_COMPONENT_URL.format(code=urllib.parse.quote(lc_code))
+    payload = _fetch_json(url, timeout=timeout)
+    if not payload or not payload.get("success"):
+        return None
+    info = _normalize_easyeda_component(lc_code, payload)
+    if not info or (not info.get("productModel") and not info.get("productName")):
+        return None
+    return info
+
+
+def _fetch_public_product(lc_code: str, timeout: float = 10.0) -> Optional[Dict[str, Any]]:
+    """公开接口通道：pro.lceda.cn 优先，EasyEDA components 兜底"""
+    info = _fetch_from_lceda(lc_code, timeout=timeout)
+    if info:
+        return info
+    return _fetch_from_easyeda(lc_code, timeout=timeout)
 
 
 def _http_get(path: str, params: dict = None, timeout: float = 30.0) -> Optional[dict]:
@@ -143,23 +387,38 @@ def stop_scraper_server():
         logger.info("LCSC scraper server stopped")
 
 
-def query_lcsc_part(lc_code: str, bom_uuid: str = None) -> Optional[Dict[str, Any]]:
+def query_lcsc_part(lc_code: str, bom_uuid: str = None, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
     """
-    查询 LCSC 零件信息（带本地缓存）
+    查询 LCSC 零件信息
+
+    查询顺序：
+      1. 本地缓存（TTL 内直接返回）
+      2. 立创 EDA 公开接口（免登录，含型号/品牌/封装/阶梯价/库存/参数/数据手册）
+      3. scraper HTTP 服务（BOM 抓取，需登录，作为兜底）
+      4. 过期缓存兜底 / subprocess 降级
 
     Args:
         lc_code: LC 编号，如 "C192666"
-        bom_uuid: BOM 清单 UUID（可选）
+        bom_uuid: BOM 清单 UUID（仅 scraper 兜底路径使用）
+        force_refresh: 忽略缓存强制刷新
 
     Returns:
         零件信息字典或 None
     """
-    # 1. 检查本地缓存
-    if lc_code in _cache:
-        logger.debug("LCSC cache hit: %s", lc_code)
-        return _cache[lc_code]
+    cached = _cache.get(lc_code)
 
-    # 2. 通过 HTTP 服务查询
+    # 1. 检查本地缓存
+    if cached and not force_refresh and _cache_is_fresh(cached):
+        logger.debug("LCSC cache hit: %s", lc_code)
+        return _public_view(cached)
+
+    # 2. 公开接口快速通道（免登录）
+    info = _fetch_public_product(lc_code)
+    if info:
+        logger.debug("LCSC public API hit: %s (%s)", lc_code, info.get("source"))
+        return _cache_store(lc_code, info)
+
+    # 3. 通过 scraper HTTP 服务查询（BOM 抓取兜底）
     params = {"lcCode": lc_code}
     if bom_uuid:
         params["bomUuid"] = bom_uuid
@@ -175,19 +434,20 @@ def query_lcsc_part(lc_code: str, bom_uuid: str = None) -> Optional[Dict[str, An
                     logger.error("LCSC health: %s", health)
                 except:
                     pass
-            return None
-        # 缓存结果
-        _cache[lc_code] = data
-        _save_cache()
-        return data
+        else:
+            return _cache_store(lc_code, data)
 
-    # 3. 降级到 subprocess 模式
+    # 4. 过期缓存兜底（外部接口异常时仍返回可用数据）
+    if cached:
+        logger.warning("LCSC refresh failed, returning stale cache: %s", lc_code)
+        return _public_view(cached)
+
+    # 5. 降级到 subprocess 模式
     logger.warning("HTTP query failed, falling back to subprocess")
     result = _query_lcsc_part_subprocess(lc_code, bom_uuid)
     if result:
-        _cache[lc_code] = result
-        _save_cache()
-    return result
+        return _cache_store(lc_code, result)
+    return None
 
 
 def _query_lcsc_part_subprocess(lc_code: str, bom_uuid: str = None) -> Optional[Dict[str, Any]]:
@@ -307,8 +567,8 @@ def preload_inventory_lc_codes():
         finally:
             db.close()
 
-        # 过滤出未缓存的编号
-        uncached = [c for c in lc_codes if c not in _cache]
+        # 过滤出未缓存或缓存已过期的编号
+        uncached = [c for c in lc_codes if not _cache_is_fresh(_cache.get(c))]
         _preload_status["total"] = len(lc_codes)
         _preload_status["cached"] = len(lc_codes) - len(uncached)
         _preload_status["done"] = _preload_status["cached"]
@@ -319,6 +579,39 @@ def preload_inventory_lc_codes():
 
         logger.info("Preloading %d LC codes (%d cached, %d to query)...",
                      len(lc_codes), _preload_status["cached"], len(uncached))
+
+        # 快速通道：公开 EDA 接口并发查询，无需浏览器/登录
+        logger.info("Preload fast path: querying %d codes via public EDA API...", len(uncached))
+        public_ok = 0
+        remaining = []
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = {pool.submit(_fetch_public_product, code, 8.0): code for code in uncached}
+            for idx, fut in enumerate(as_completed(futures), 1):
+                code = futures[fut]
+                try:
+                    info = fut.result()
+                except Exception as e:
+                    logger.debug("Public API preload failed for %s: %s", code, e)
+                    info = None
+                if info:
+                    _cache[code] = {**_public_view(info), "_cached_at": time.time()}
+                    _preload_status["queried"] += 1
+                    public_ok += 1
+                else:
+                    remaining.append(code)
+                _preload_status["current"] = code
+                _preload_status["done"] = _preload_status["cached"] + idx
+                if idx % 20 == 0:
+                    _save_cache()
+        _save_cache()
+        logger.info("Public API preload: %d ok, %d left for scraper fallback", public_ok, len(remaining))
+
+        uncached = remaining
+        if not uncached:
+            logger.info("Preload complete via public API: %d total, %d cached, %d queried, %d failed",
+                         _preload_status["total"], _preload_status["cached"],
+                         _preload_status["queried"], _preload_status["failed"])
+            return
 
         # 批量查询（每批 50 个，最优平衡点）
         BATCH_SIZE = 50
@@ -342,7 +635,7 @@ def preload_inventory_lc_codes():
 
                         for code, result in batch_results.items():
                             if result and "error" not in result:
-                                _cache[code] = result
+                                _cache[code] = {**_public_view(result), "_cached_at": time.time()}
                                 _preload_status["queried"] += 1
                             else:
                                 all_failed.append(code)
@@ -384,7 +677,7 @@ def preload_inventory_lc_codes():
                             retry_results = data.get("results", {})
                             for code, result in retry_results.items():
                                 if result and "error" not in result:
-                                    _cache[code] = result
+                                    _cache[code] = {**_public_view(result), "_cached_at": time.time()}
                                     _preload_status["queried"] += 1
                                     _preload_status["failed"] -= 1
                             _save_cache()

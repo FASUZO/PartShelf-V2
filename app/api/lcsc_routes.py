@@ -13,11 +13,16 @@ router = APIRouter()
 
 
 @router.get("/query/{lc_code}")
-async def query_part(lc_code: str, bom_uuid: str = Query(None), user=Depends(get_current_user_required)):
-    """查询 LCSC 零件信息"""
+async def query_part(
+    lc_code: str,
+    bom_uuid: str = Query(None),
+    refresh: bool = Query(False, description="忽略本地缓存，强制刷新"),
+    user=Depends(get_current_user_required),
+):
+    """查询 LCSC 零件信息（优先立创 EDA 公开接口，免登录）"""
     if not lc_code.startswith('C') or not lc_code[1:].isdigit():
         raise HTTPException(status_code=400, detail="Invalid LC code format")
-    result = query_lcsc_part(lc_code, bom_uuid)
+    result = query_lcsc_part(lc_code, bom_uuid, force_refresh=refresh)
     if result is None:
         raise HTTPException(status_code=404, detail="LCSC查询失败: %s 未找到或LCSC服务不可用" % lc_code)
     return result
