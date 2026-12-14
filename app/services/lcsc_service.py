@@ -8,6 +8,7 @@ import subprocess
 import json
 import os
 import logging
+import re
 import threading
 import time
 import urllib.parse
@@ -27,7 +28,11 @@ _scraper_process = None
 
 # 立创 EDA 公开商品接口（返回型号/品牌/封装/阶梯价/库存/参数/数据手册，无需登录）
 LCEDA_SEARCH_URL = "https://pro.lceda.cn/api/eda/product/search"
-EASYEDA_COMPONENT_URL = "https://easyeda.com/api/products/{code}/components?version=6.4.19.5"
+EASYEDA_COMPONENT_URLS = (
+    "https://lceda.cn/api/products/{code}/components?version=6.4.19.5",
+    "https://easyeda.com/api/products/{code}/components?version=6.4.19.5",
+)
+SZLCSC_ITEM_URL = "https://item.szlcsc.com/{item_id}.html"
 _LCEDA_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -186,7 +191,9 @@ def _normalize_lceda_product(p: Dict[str, Any]) -> Dict[str, Any]:
     # 优先保留商品图（jpg/png），过滤证书类图片之外的杂项也在首位
     image = images[0] if images else ""
 
-    params = _normalize_params(device.get("description") or device.get("Description") or "")
+    raw_device_desc = device.get("description") or device.get("Description") or ""
+    params = _normalize_params(raw_device_desc)
+    description = p.get("desc") or (raw_device_desc if not params else "") or p.get("catalogName") or ""
 
     return {
         "lcCode": code,
@@ -200,7 +207,7 @@ def _normalize_lceda_product(p: Dict[str, Any]) -> Dict[str, Any]:
         "stockStatus": "now" if stock > 0 else "unknown",
         "moq": moq,
         "params": params,
-        "description": p.get("desc") or p.get("catalogName") or "",
+        "description": description,
         "category": p.get("catalogName") or "",
         "image": image,
         "datasheetUrl": datasheet_url,
@@ -230,6 +237,9 @@ def _fetch_from_lceda(lc_code: str, timeout: float = 10.0) -> Optional[Dict[str,
     info = _normalize_lceda_product(target)
     if not info.get("productModel") and not info.get("productName"):
         return None
+    # 商品无键值参数时，用立创商品详情页补全参数/库存/价格
+    if not info.get("params") and target.get("id"):
+        info = _enrich_from_szlcsc_item(info, target.get("id"))
     return info
 
 
@@ -284,26 +294,131 @@ def _normalize_easyeda_component(lc_code: str, payload: Dict[str, Any]) -> Optio
         "productUrl": lc.get("url") or sz.get("url") or "",
         "jlcpcbPartClass": c_para.get("JLCPCB Part Class") or "",
         "source": "easyeda",
+        "_szlcsc_id": sz.get("id") or lc.get("id"),
     }
 
 
 def _fetch_from_easyeda(lc_code: str, timeout: float = 10.0) -> Optional[Dict[str, Any]]:
-    url = EASYEDA_COMPONENT_URL.format(code=urllib.parse.quote(lc_code))
-    payload = _fetch_json(url, timeout=timeout)
-    if not payload or not payload.get("success"):
+    for url_tpl in EASYEDA_COMPONENT_URLS:
+        url = url_tpl.format(code=urllib.parse.quote(lc_code))
+        payload = _fetch_json(url, timeout=timeout)
+        if not payload or not payload.get("success"):
+            continue
+        info = _normalize_easyeda_component(lc_code, payload)
+        if info and (info.get("productModel") or info.get("productName")):
+            return info
+    return None
+
+
+def _fetch_from_szlcsc_item(item_id: Any, timeout: float = 10.0) -> Optional[Dict[str, Any]]:
+    """商品详情页兜底：解析 __NEXT_DATA__（参数表/库存/封装）与 JSON-LD（价格/分类）"""
+    if not item_id:
         return None
-    info = _normalize_easyeda_component(lc_code, payload)
-    if not info or (not info.get("productModel") and not info.get("productName")):
+    url = SZLCSC_ITEM_URL.format(item_id=item_id)
+    req = urllib.request.Request(url, headers=_LCEDA_HEADERS)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            html = resp.read().decode("utf-8", errors="replace")
+    except Exception as e:
+        logger.debug("SZLCSC item GET %s failed: %s", url, e)
         return None
-    return info
+
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
+    if not m:
+        return None
+    try:
+        web = ((json.loads(m.group(1)).get("props") or {}).get("pageProps") or {}).get("webData") or {}
+    except Exception:
+        return None
+    pr = web.get("productRecord") or {}
+    brand = (web.get("brandVO") or {}).get("brandName") or pr.get("ePlateName") or ""
+
+    pairs = []
+    for item in web.get("paramList") or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("parameterName") or "").strip()
+        val = str(item.get("parameterValue") or item.get("parameterDetailValue") or "").strip()
+        if name and val and val != "-":
+            pairs.append(f"{name}：{val}")
+    params = "; ".join(pairs)
+
+    price = ""
+    pm = re.search(r'"priceCurrency"\s*:\s*"CNY"\s*,\s*"price"\s*:\s*([0-9.]+)', html)
+    if pm:
+        price = pm.group(1)
+    category = ""
+    cm = re.search(r'"category"\s*:\s*"([^"]+)"', html)
+    if cm:
+        category = cm.group(1)
+
+    try:
+        stock = int(pr.get("stockNumber") or 0)
+    except (TypeError, ValueError):
+        stock = 0
+    try:
+        moq = int(pr.get("theRatio") or pr.get("minBuyNumber") or 1)
+    except (TypeError, ValueError):
+        moq = 1
+    images = [u for u in str(pr.get("luceneBreviaryImageUrls") or "").split("<$>") if u.strip()]
+
+    return {
+        "lcCode": pr.get("sku") or "",
+        "productName": pr.get("productName") or "",
+        "productModel": pr.get("productModel") or "",
+        "brand": brand,
+        "pack": pr.get("encapsulationModel") or "",
+        "price": price,
+        "priceList": [],
+        "stock": stock,
+        "stockStatus": "now" if stock > 0 else "unknown",
+        "moq": moq,
+        "params": params,
+        "description": category or pr.get("productName") or "",
+        "category": category,
+        "image": images[0] if images else "",
+        "datasheetUrl": "",
+        "productUrl": url,
+        "jlcpcbPartClass": "",
+        "source": "szlcsc",
+    }
+
+
+def _enrich_from_szlcsc_item(info: Dict[str, Any], item_id: Any) -> Dict[str, Any]:
+    item = _fetch_from_szlcsc_item(item_id)
+    if not item:
+        return info
+    merged = dict(info)
+    for key in ("productModel", "brand", "pack", "params", "category", "image"):
+        if item.get(key):
+            merged[key] = item[key]
+    if (item.get("category") or not merged.get("description")) and item.get("description"):
+        merged["description"] = item["description"]
+    if not merged.get("price") and item.get("price"):
+        merged["price"] = item["price"]
+    if not merged.get("stock") and item.get("stock"):
+        merged["stock"] = item["stock"]
+    merged["stockStatus"] = "now" if (merged.get("stock") or 0) > 0 else "unknown"
+    merged["moq"] = item.get("moq") or merged.get("moq")
+    merged["productUrl"] = item.get("productUrl") or merged.get("productUrl") or ""
+    merged["source"] = "szlcsc"
+    return merged
 
 
 def _fetch_public_product(lc_code: str, timeout: float = 10.0) -> Optional[Dict[str, Any]]:
-    """公开接口通道：pro.lceda.cn 优先，EasyEDA components 兜底"""
+    """公开接口通道：pro.lceda.cn 优先，EasyEDA components + 立创商品页兜底"""
     info = _fetch_from_lceda(lc_code, timeout=timeout)
     if info:
         return info
-    return _fetch_from_easyeda(lc_code, timeout=timeout)
+    info = _fetch_from_easyeda(lc_code, timeout=timeout)
+    if info:
+        item_id = info.pop("_szlcsc_id", None)
+        if item_id:
+            info = _enrich_from_szlcsc_item(info, item_id)
+        return info
+    return None
 
 
 def _http_get(path: str, params: dict = None, timeout: float = 30.0) -> Optional[dict]:
