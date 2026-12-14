@@ -226,17 +226,24 @@ function adjustStockForBatch(index, partId) {
 
     const formData = new FormData();
     formData.append('part_id', partId);
-    formData.append('quantity_change', qty - part.quantity);
+    formData.append('operation_mode', 'set');
+    formData.append('quantity', qty);
     formData.append('remark', '批量出库前调整库存');
 
     fetch('/api/inventory/update_quantity', {
         method: 'POST',
         body: formData
     })
-    .then(response => response.json())
+    .then(response => {
+        if (!response.ok) {
+            return response.json().then(err => { throw new Error(err.detail || '调整失败'); });
+        }
+        return response.json();
+    })
     .then(data => {
-        showToast('库存已调整', 'success');
-        part.quantity = qty;
+        const msg = data.message && data.message !== '库存更新成功' ? data.message : '库存已调整';
+        showToast(msg, 'success');
+        part.quantity = data.new_quantity;
         if (part.quantity >= item.requestQuantity) {
             item.status = 'ok';
         }
@@ -264,7 +271,8 @@ function confirmBatchStockOut() {
     okItems.forEach(item => {
         const formData = new FormData();
         formData.append('part_id', item.selectedPart.id);
-        formData.append('quantity_change', -item.requestQuantity);
+        formData.append('operation_mode', 'subtract');
+        formData.append('quantity', item.requestQuantity);
         formData.append('remark', remark);
 
         fetch('/api/inventory/update_quantity', {
@@ -546,7 +554,8 @@ function confirmBatchStockIn() {
     okItems.forEach(item => {
         const formData = new FormData();
         formData.append('part_id', item.selectedPart.id);
-        formData.append('quantity_change', item.requestQuantity);
+        formData.append('operation_mode', 'add');
+        formData.append('quantity', item.requestQuantity);
         formData.append('remark', remark);
 
         fetch('/api/inventory/update_quantity', {

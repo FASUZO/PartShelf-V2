@@ -8,6 +8,7 @@ services:
     volumes:
       - ./db:/app/db
       - ./data:/app/data
+      - ./static:/app/static
     environment:
       - DATABASE_URL=sqlite:////app/db/partshelf.db
       - LOG_LEVEL=WARNING

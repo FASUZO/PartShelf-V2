@@ -103,6 +103,14 @@ def update_quantity(
     elif qty is None or qty <= 0:
         raise HTTPException(status_code=400, detail="变动数量必须大于 0")
 
+    if mode == "set":
+        # set 成与当前相同的数量视为无操作，返回明确提示且不写历史
+        from app.crud.inventory import get_inventory_by_part_id
+        inv = get_inventory_by_part_id(db, part_id)
+        if inv and inv.quantity_available == qty:
+            logger.info("库存无变化(set 同值): part_id=%d, quantity=%d", part_id, qty)
+            return {"success": True, "new_quantity": qty, "message": "库存未变化"}
+
     update_data = PartInventoryQuantityUpdate(
         part_id=part_id,
         quantity=qty,

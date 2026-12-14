@@ -289,6 +289,10 @@ class InventoryService:
                     detail=f"Quantity cannot be negative. Calculated quantity: {new_quantity}"
                 )
 
+            # 数量未变化：不写库、不记历史，避免 quantity_change=0 的噪声记录
+            if new_quantity == quantity_before:
+                return PartInventoryQuantity(updatedQuantity=db_inventory.quantity_available)
+
             # 更新库存
             db_inventory.quantity_available = new_quantity
             update_inventory_quantity(db, db_inventory)

@@ -281,17 +281,18 @@ function bindQrStockInForm() {
         // 调用入库API
         const formData = new FormData();
         formData.append('part_id', partId);
-        formData.append('quantity_change', quantity);
+        formData.append('operation_mode', 'add');
+        formData.append('quantity', quantity);
         formData.append('remark', remark);
 
         fetch('/api/inventory/update_quantity', {
             method: 'POST',
             body: formData
         })
-        .then(response => {
-            if (!response.ok) throw new Error('入库失败');
-            return response.json();
-        })
+        .then(response => response.json().then(data => {
+            if (!response.ok) throw new Error(data.detail || '入库失败');
+            return data;
+        }))
         .then(data => {
             // 关闭模态框
             const modal = bootstrap.Modal.getInstance(document.getElementById('qrScanModal'));

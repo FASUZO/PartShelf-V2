@@ -5,9 +5,12 @@
 
 // 执行库存操作（入库/出库）
 function performStockOperation(partId, quantity, type, remark) {
+    const mode = type === 'in' ? 'add' : 'subtract';
+    const qty = Math.abs(parseInt(quantity, 10));
     const formData = new FormData();
     formData.append('part_id', partId);
-    formData.append('quantity_change', quantity);
+    formData.append('operation_mode', mode);
+    formData.append('quantity', qty);
     formData.append('remark', remark);
     
     fetch('/api/inventory/update_quantity', {
@@ -28,7 +31,7 @@ function performStockOperation(partId, quantity, type, remark) {
 
         // 显示成功消息
         const actionText = type === 'in' ? '入库' : '出库';
-        const changeText = type === 'in' ? '+' + quantity : '-' + quantity;
+        const changeText = (type === 'in' ? '+' : '-') + qty;
         console.info('[库存] %s成功: part_id=%d, 变动=%s, 新库存=%d, 备注="%s"', actionText, partId, changeText, data.new_quantity, remark || '(无)');
         showToast(`${actionText}成功！当前库存: ${data.new_quantity}`, 'success');
         
